@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository, SelectQueryBuilder } from 'typeorm';
 import { Transaction } from '../entities/transaction.entity';
+import { PaymentMethod } from '../entities/payment-method.entity';
 import { TransactionQueryDto } from './dto/transaction-query.dto';
 import { TransactionStatsDto, TransactionWebDto } from './dto/transaction-response.dto';
 import { PaginatedResponseDto, createPaginatedResponse } from '../common/dto/pagination.dto';
@@ -11,6 +12,8 @@ export class TransactionsService {
   constructor(
     @InjectRepository(Transaction)
     private transactionRepository: Repository<Transaction>,
+    @InjectRepository(PaymentMethod)
+    private paymentMethodRepository: Repository<PaymentMethod>,
   ) {}
 
   async findAll(query: TransactionQueryDto): Promise<PaginatedResponseDto<TransactionWebDto>> {
@@ -63,14 +66,37 @@ export class TransactionsService {
     queryBuilder.skip(skip).take(limit);
 
     const transactions = await queryBuilder.getMany();
+    const paymentMethodMap = await this.loadPaymentMethodMap(transactions);
 
     // Transform to web format
-    const transformedTransactions = transactions.map(t => this.transformToWebFormat(t));
+    const transformedTransactions = transactions.map(t => this.transformToWebFormat(t, paymentMethodMap));
 
     return createPaginatedResponse(transformedTransactions, total, page, limit);
   }
 
-  private transformToWebFormat(transaction: Transaction): TransactionWebDto {
+  private async loadPaymentMethodMap(
+    transactions: Transaction[],
+  ): Promise<Map<number, string>> {
+    const localIds = Array.from(
+      new Set(
+        transactions
+          .map((t) => t.paymentMethodId)
+          .filter((id): id is number => typeof id === 'number'),
+      ),
+    );
+    if (localIds.length === 0) return new Map();
+
+    const methods = await this.paymentMethodRepository.find({
+      where: { localId: In(localIds) },
+      select: ['localId', 'name'],
+    });
+    return new Map(methods.map((pm) => [pm.localId, pm.name]));
+  }
+
+  private transformToWebFormat(
+    transaction: Transaction,
+    paymentMethodMap?: Map<number, string>,
+  ): TransactionWebDto {
     const rawType = transaction.transactionType;
     const validTypes: TransactionWebDto['type'][] = ['income', 'expense', 'positive_return', 'negative_return'];
     const type = validTypes.includes(rawType as TransactionWebDto['type']) ? (rawType as TransactionWebDto['type']) : 'income';
@@ -81,7 +107,11 @@ export class TransactionsService {
       type,
       category: transaction.service?.category || 'Uncategorized',
       description: transaction.description || undefined,
-      paymentMethod: transaction.paymentMethodId ? undefined : undefined, // TODO: Map paymentMethodId to name if payment methods table exists
+      paymentMethod:
+        typeof transaction.paymentMethodId === 'number' && paymentMethodMap
+          ? paymentMethodMap.get(transaction.paymentMethodId)
+          : undefined,
+      paymentMethodId: transaction.paymentMethodId,
       transactionDate: transaction.transactionDate.toISOString(),
       member: transaction.member ? {
         id: transaction.member.id,
@@ -96,18 +126,51 @@ export class TransactionsService {
       where: { id },
       relations: ['member', 'service'],
     });
-    return transaction ? this.transformToWebFormat(transaction) : null;
+    if (!transaction) return null;
+    const paymentMethodMap = await this.loadPaymentMethodMap([transaction]);
+    return this.transformToWebFormat(transaction, paymentMethodMap);
   }
 
   async findByMember(memberId: number, query: TransactionQueryDto): Promise<PaginatedResponseDto<TransactionWebDto>> {
     return this.findAll({ ...query, memberId });
   }
 
+  private applyStatsFilters(
+    queryBuilder: SelectQueryBuilder<Transaction>,
+    query?: Pick<TransactionQueryDto, 'transactionType' | 'startDate' | 'endDate'>,
+  ): SelectQueryBuilder<Transaction> {
+    if (!query) return queryBuilder;
+
+    if (query.transactionType) {
+      queryBuilder.andWhere('transaction.transactionType = :transactionType', {
+        transactionType: query.transactionType,
+      });
+    }
+
+    if (query.startDate) {
+      queryBuilder.andWhere('transaction.transactionDate >= :startDate', {
+        startDate: new Date(query.startDate),
+      });
+    }
+
+    if (query.endDate) {
+      const endDateTime = new Date(query.endDate);
+      endDateTime.setHours(23, 59, 59, 999);
+      queryBuilder.andWhere('transaction.transactionDate <= :endDate', {
+        endDate: endDateTime,
+      });
+    }
+
+    return queryBuilder;
+  }
+
   /**
    * All date boundaries use UTC for consistent behaviour regardless of server timezone.
    * Inflows = income (paid) + positive_return; Outflows = expense + negative_return.
    */
-  async getStats(): Promise<TransactionStatsDto> {
+  async getStats(
+    query?: Pick<TransactionQueryDto, 'transactionType' | 'startDate' | 'endDate'>,
+  ): Promise<TransactionStatsDto> {
     const now = new Date();
     const y = now.getUTCFullYear();
     const m = now.getUTCMonth();
@@ -122,68 +185,83 @@ export class TransactionsService {
 
     const totalIncome = parseFloat(
       (
-        await this.transactionRepository
-          .createQueryBuilder('transaction')
-          .select('SUM(transaction.amount)', 'total')
-          .where(inflowsWhere)
-          .getRawOne()
+        await this.applyStatsFilters(
+          this.transactionRepository
+            .createQueryBuilder('transaction')
+            .select('SUM(transaction.amount)', 'total')
+            .where(inflowsWhere),
+          query,
+        ).getRawOne()
       )?.total || '0',
     );
     const totalOutflows = parseFloat(
       (
-        await this.transactionRepository
-          .createQueryBuilder('transaction')
-          .select('SUM(transaction.amount)', 'total')
-          .where(outflowsWhere)
-          .getRawOne()
+        await this.applyStatsFilters(
+          this.transactionRepository
+            .createQueryBuilder('transaction')
+            .select('SUM(transaction.amount)', 'total')
+            .where(outflowsWhere),
+          query,
+        ).getRawOne()
       )?.total || '0',
     );
 
     const thisMonthIncome = parseFloat(
       (
-        await this.transactionRepository
-          .createQueryBuilder('transaction')
-          .select('SUM(transaction.amount)', 'total')
-          .where(inflowsWhere)
-          .andWhere('transaction.transactionDate >= :startOfMonth', { startOfMonth })
-          .getRawOne()
+        await this.applyStatsFilters(
+          this.transactionRepository
+            .createQueryBuilder('transaction')
+            .select('SUM(transaction.amount)', 'total')
+            .where(inflowsWhere)
+            .andWhere('transaction.transactionDate >= :startOfMonth', { startOfMonth }),
+          query,
+        ).getRawOne()
       )?.total || '0',
     );
     const thisMonthOutflows = parseFloat(
       (
-        await this.transactionRepository
-          .createQueryBuilder('transaction')
-          .select('SUM(transaction.amount)', 'total')
-          .where(outflowsWhere)
-          .andWhere('transaction.transactionDate >= :startOfMonth', { startOfMonth })
-          .getRawOne()
+        await this.applyStatsFilters(
+          this.transactionRepository
+            .createQueryBuilder('transaction')
+            .select('SUM(transaction.amount)', 'total')
+            .where(outflowsWhere)
+            .andWhere('transaction.transactionDate >= :startOfMonth', { startOfMonth }),
+          query,
+        ).getRawOne()
       )?.total || '0',
     );
 
     const lastMonthIncome = parseFloat(
       (
-        await this.transactionRepository
-          .createQueryBuilder('transaction')
-          .select('SUM(transaction.amount)', 'total')
-          .where(inflowsWhere)
-          .andWhere('transaction.transactionDate >= :startOfLastMonth', { startOfLastMonth })
-          .andWhere('transaction.transactionDate < :startOfMonth', { startOfMonth })
-          .getRawOne()
+        await this.applyStatsFilters(
+          this.transactionRepository
+            .createQueryBuilder('transaction')
+            .select('SUM(transaction.amount)', 'total')
+            .where(inflowsWhere)
+            .andWhere('transaction.transactionDate >= :startOfLastMonth', { startOfLastMonth })
+            .andWhere('transaction.transactionDate < :startOfMonth', { startOfMonth }),
+          query,
+        ).getRawOne()
       )?.total || '0',
     );
     const lastMonthOutflows = parseFloat(
       (
-        await this.transactionRepository
-          .createQueryBuilder('transaction')
-          .select('SUM(transaction.amount)', 'total')
-          .where(outflowsWhere)
-          .andWhere('transaction.transactionDate >= :startOfLastMonth', { startOfLastMonth })
-          .andWhere('transaction.transactionDate < :startOfMonth', { startOfMonth })
-          .getRawOne()
+        await this.applyStatsFilters(
+          this.transactionRepository
+            .createQueryBuilder('transaction')
+            .select('SUM(transaction.amount)', 'total')
+            .where(outflowsWhere)
+            .andWhere('transaction.transactionDate >= :startOfLastMonth', { startOfLastMonth })
+            .andWhere('transaction.transactionDate < :startOfMonth', { startOfMonth }),
+          query,
+        ).getRawOne()
       )?.total || '0',
     );
 
-    const totalCount = await this.transactionRepository.count();
+    const totalCount = await this.applyStatsFilters(
+      this.transactionRepository.createQueryBuilder('transaction'),
+      query,
+    ).getCount();
 
     const last7Days: { date: string; income: number; outflows: number }[] = [];
     for (let i = 0; i < 7; i++) {
@@ -191,24 +269,28 @@ export class TransactionsService {
       const dayEnd = new Date(Date.UTC(y, m, d - i + 1));
       const dayIncome = parseFloat(
         (
-          await this.transactionRepository
-            .createQueryBuilder('transaction')
-            .select('SUM(transaction.amount)', 'total')
-            .where(inflowsWhere)
-            .andWhere('transaction.transactionDate >= :dayStart', { dayStart })
-            .andWhere('transaction.transactionDate < :dayEnd', { dayEnd })
-            .getRawOne()
+          await this.applyStatsFilters(
+            this.transactionRepository
+              .createQueryBuilder('transaction')
+              .select('SUM(transaction.amount)', 'total')
+              .where(inflowsWhere)
+              .andWhere('transaction.transactionDate >= :dayStart', { dayStart })
+              .andWhere('transaction.transactionDate < :dayEnd', { dayEnd }),
+            query,
+          ).getRawOne()
         )?.total || '0',
       );
       const dayOutflows = parseFloat(
         (
-          await this.transactionRepository
-            .createQueryBuilder('transaction')
-            .select('SUM(transaction.amount)', 'total')
-            .where(outflowsWhere)
-            .andWhere('transaction.transactionDate >= :dayStart', { dayStart })
-            .andWhere('transaction.transactionDate < :dayEnd', { dayEnd })
-            .getRawOne()
+          await this.applyStatsFilters(
+            this.transactionRepository
+              .createQueryBuilder('transaction')
+              .select('SUM(transaction.amount)', 'total')
+              .where(outflowsWhere)
+              .andWhere('transaction.transactionDate >= :dayStart', { dayStart })
+              .andWhere('transaction.transactionDate < :dayEnd', { dayEnd }),
+            query,
+          ).getRawOne()
         )?.total || '0',
       );
       last7Days.push({
@@ -231,12 +313,3 @@ export class TransactionsService {
     };
   }
 }
-
-
-
-
-
-
-
-
-
