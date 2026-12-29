@@ -50,12 +50,7 @@ export class SmsService {
     @InjectRepository(SmsMessage)
     private smsMessageRepository: Repository<SmsMessage>,
     private smsConfig: SmsConfigService,
-  ) {
-    const config = this.smsConfig.getConfig();
-    if (config.token === 'development-token') {
-      this.logger.warn('⚠️  SMS Service running in DEVELOPMENT MODE - messages will be logged but not sent');
-    }
-  }
+  ) {}
 
   private async sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));

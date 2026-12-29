@@ -1,4 +1,9 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnModuleInit,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 export interface SmsConfig {
@@ -11,36 +16,30 @@ export interface SmsConfig {
 
 @Injectable()
 export class SmsConfigService implements OnModuleInit {
+  private readonly logger = new Logger(SmsConfigService.name);
   private config: SmsConfig;
 
   constructor(private configService: ConfigService) {}
 
+  // A missing token turns SMS off rather than stopping the API from starting.
   onModuleInit() {
+    if (!this.configService.get<string>('AFRO_TOKEN')) {
+      this.logger.warn(
+        'AFRO_TOKEN is not set: SMS is disabled until it is configured',
+      );
+      return;
+    }
     this.validateConfig();
   }
 
   private validateConfig(): void {
     const token = this.configService.get<string>('AFRO_TOKEN');
     const senderName = this.configService.get<string>('AFRO_SENDER_NAME');
-    const nodeEnv = this.configService.get<string>('NODE_ENV', 'development');
 
-    // In development, SMS can be optional (will log instead of sending)
-    if (!token && nodeEnv === 'production') {
-      throw new Error(
-        'SMS configuration error: AFRO_TOKEN environment variable is required in production',
-      );
-    }
-
-    // If no token provided in development, use dummy config
     if (!token) {
-      this.config = {
-        token: 'development-token',
-        senderName: senderName || 'Tatek Gym',
-        identifierId: undefined,
-        baseUrl: 'https://api.afromessage.com/api',
-        callbackBaseUrl: undefined,
-      };
-      return;
+      throw new ServiceUnavailableException(
+        'SMS is not configured: set AFRO_TOKEN to enable it',
+      );
     }
 
     // Sender name is optional for beta testing - if not provided, AfroMessage will use default

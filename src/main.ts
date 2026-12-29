@@ -69,7 +69,9 @@ async function bootstrap() {
   });
 
   const configuredPort = process.env.PORT ? Number(process.env.PORT) : 43123;
-  await app.listen(configuredPort);
+  // HOST=127.0.0.1 on the server keeps the API reachable only through nginx.
+  if (process.env.HOST) await app.listen(configuredPort, process.env.HOST);
+  else await app.listen(configuredPort);
   const appUrl = await app.getUrl();
   console.log(`Application is running on: ${appUrl}`);
   console.log(`Swagger documentation available at: ${appUrl}/api/docs`);

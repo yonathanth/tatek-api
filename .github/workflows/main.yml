@@ -1,64 +1,58 @@
-name: Deploy Tatek Gym API
+name: Deploy tatek-gym-api
 
+# Off until the server is set up: repo → Settings → Variables → DEPLOY_ENABLED = true.
 on:
   push:
-    branches:
-      - master
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
-  deploy_production:
-    if: github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
-
+  deploy:
+    if: vars.DEPLOY_ENABLED == 'true'
+    # Same Ubuntu as the server, so packages built here run there.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v3
-
-      - name: Connect with VPS via SSH
-        uses: appleboy/ssh-action@master
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      # Built here, not on the server: it's small and shared with other live apps.
+      - run: npm run build
+      - run: npm prune --omit=dev --no-audit --no-fund
+      - name: Pack the build
+        run: tar -czf build.tgz dist node_modules package.json deploy/release.sh
+      - name: Send the build
+        uses: appleboy/scp-action@v1
         with:
           host: ${{ secrets.HOST }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.PRIVATE_KEY }}
           port: ${{ secrets.SSH_PORT }}
+          source: build.tgz
+          target: apps/tatek-gym-api-incoming
+      - name: Go live
+        uses: appleboy/ssh-action@v1
+        env:
+          SHA: ${{ github.sha }}
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.PRIVATE_KEY }}
+          port: ${{ secrets.SSH_PORT }}
+          envs: SHA
+          command_timeout: 10m
           script: |
-            # Create and move to the API directory
-            mkdir -p apps/tatek-gym-api && cd apps/tatek-gym-api
-
-            # Check if repo exists, otherwise clone
-            if [ -d ".git" ]; then
-              echo "Repository exists. Pulling latest changes..."
-              git stash
-              git pull origin master
-            else
-              echo "Cloning API repository..."
-              git clone -b master https://github.com/yonathanth/tatek-api.git .
-            fi
-
-            # Install dependencies
-            echo "Installing dependencies..."
-            npm install --force
-
-            # Run Prisma setup (Database Schema)
-            echo "Running database migrations..."
-            npx prisma generate
-            npx prisma db push
-
-            # Build the application
-            echo "Building application..."
-            npm run build
-
-            # PM2 Process Management
-            pid=$(pm2 pid "tatek-gym-api" 2>/dev/null)
-            if [ -n "$pid" ] && [ "$pid" != "0" ]; then
-              echo "Reloading tatek-gym-api..."
-              pm2 reload "tatek-gym-api"
-              pm2 save
-            else
-              echo "Starting new PM2 process for tatek-gym-api..."
-              pm2 start npm --name "tatek-gym-api" -- start
-              pm2 startup
-              pm2 save
-            fi
-
-            echo "✅ Tatek Gym API deployed successfully!"
+            set -e
+            cd ~/apps/tatek-gym-api-incoming
+            tar -xzf build.tgz deploy/release.sh
+            bash deploy/release.sh "$PWD/build.tgz"
